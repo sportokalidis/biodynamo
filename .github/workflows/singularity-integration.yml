@@ -26,10 +26,16 @@ jobs:
           echo root:100000:65536 >> /etc/subuid
           echo root:100000:65536 >> /etc/subgid
 
-      - name: Set correct branch...
+      # Build the code under test: for pull requests from forks the branch only
+      # exists in the fork, so take both repository and branch from the PR head.
+      - name: Set correct repository and branch...
+        env:
+          BDM_REPO: ${{ github.event.pull_request.head.repo.clone_url || format('{0}/{1}.git', github.server_url, github.repository) }}
+          BDM_BRANCH: ${{ github.head_ref || github.ref_name }}
         run: |
-          export GITHUB_BRANCH_NAME=${{ github.head_ref || github.ref_name }}
-          sed -i "s|BDM_BRANCH=\"master\"|BDM_BRANCH=\"$GITHUB_BRANCH_NAME\"|" Singularity
+          sed -i "s|BDM_REPO=\"https://github.com/BioDynaMo/biodynamo.git\"|BDM_REPO=\"$BDM_REPO\"|" Singularity
+          sed -i "s|BDM_BRANCH=\"master\"|BDM_BRANCH=\"$BDM_BRANCH\"|" Singularity
+          grep -n "BDM_REPO=\|BDM_BRANCH=" Singularity
 
       - name: Build singularity image...
         run: |

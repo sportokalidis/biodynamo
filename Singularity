@@ -66,10 +66,10 @@ From:ubuntu:20.04
   git config --system user.name "Test User"
   git config --system user.email user@test.com
 
+  export BDM_REPO="https://github.com/BioDynaMo/biodynamo.git"
   export BDM_BRANCH="master"
-  git clone https://github.com/BioDynaMo/biodynamo.git
+  git clone --branch "$BDM_BRANCH" "$BDM_REPO" biodynamo
   cd biodynamo
-  git checkout $BDM_BRANCH
 
   mkdir build
   cd build
