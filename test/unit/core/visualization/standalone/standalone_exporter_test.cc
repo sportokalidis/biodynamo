@@ -44,14 +44,12 @@ using standalone_exporter_test_internal::StandaloneTestCell;
 
 namespace {
 
-// Prepares `dir` as an empty directory, removing any leftovers from a
-// previous run of the same test (gtest reuses TEST_NAME's output directory
-// across runs, it does not create a fresh one per invocation).
-std::string FreshVizDir(Simulation* sim) {
+// Empties the simulation's output directory, where the exporter writes,
+// removing files left by a previous run of the same test.
+std::string FreshOutputDir(Simulation* sim) {
   std::filesystem::remove_all(sim->GetOutputDir());
-  std::string viz_dir = Concat(sim->GetOutputDir(), "/viz");
-  std::filesystem::create_directories(viz_dir);
-  return viz_dir;
+  std::filesystem::create_directories(sim->GetOutputDir());
+  return sim->GetOutputDir();
 }
 
 // Counts regular files in `dir` whose name starts with `prefix`.
@@ -66,14 +64,12 @@ std::size_t CountFilesWithPrefix(const std::string& dir,
   return count;
 }
 
-// Counts "agents_<N>.pvtu" index files in `dir`: one per successful
-// StandaloneExporter::WriteStep() call, regardless of how many per-thread
-// "agents_<N>_p<P>.vtu" piece files that call also produced.
-std::size_t CountAgentsPvtuFiles(const std::string& dir) {
+// Counts the .pvtu index files in `dir`: one per agent type and exported
+// step, however many piece files each has.
+std::size_t CountPvtuFiles(const std::string& dir) {
   std::size_t count = 0;
   for (const auto& entry : std::filesystem::directory_iterator(dir)) {
-    const std::string name = entry.path().filename().string();
-    if (name.rfind("agents_", 0) == 0 && entry.path().extension() == ".pvtu") {
+    if (entry.path().extension() == ".pvtu") {
       count++;
     }
   }
@@ -137,24 +133,25 @@ TEST(VisualizationAdaptorDeathTest, CreateStandaloneHandler) {
 }
 
 // -----------------------------------------------------------------------------
-TEST(StandaloneExporterTest, WriteStepCreatesExpectedFiles) {
-  Simulation sim(TEST_NAME);
-  std::string viz_dir = FreshVizDir(&sim);
+TEST(StandaloneExporterTest, WriteAgentsCreatesExpectedFiles) {
+  Simulation sim(TEST_NAME,
+                 [](Param* param) { param->visualize_agents["Cell"] = {}; });
+  std::string out_dir = FreshOutputDir(&sim);
   auto* rm = sim.GetResourceManager();
 
   rm->AddAgent(new Cell({0, 0, 0}));
   rm->AddAgent(new Cell({1, 2, 3}));
   rm->AddAgent(new Cell({-5, 5, 0.9}));
 
-  StandaloneExporter exporter(viz_dir);
-  exporter.WriteStep();
+  StandaloneExporter exporter(out_dir);
+  exporter.WriteAgents(0);
 
-  std::size_t pieces = CountFilesWithPrefix(viz_dir, "agents_0_p");
+  std::size_t pieces = CountFilesWithPrefix(out_dir, "Cell-0_");
   EXPECT_GT(pieces, 0u);
-  EXPECT_TRUE(FileExists(Concat(viz_dir, "/agents_0.pvtu")));
+  EXPECT_TRUE(FileExists(Concat(out_dir, "/Cell-0.pvtu")));
 
   // One <Piece Source=.../> line per on-disk piece file.
-  std::string pvtu = ReadFile(Concat(viz_dir, "/agents_0.pvtu"));
+  std::string pvtu = ReadFile(Concat(out_dir, "/Cell-0.pvtu"));
   std::size_t piece_refs = 0;
   std::string::size_type pos = 0;
   while ((pos = pvtu.find("<Piece Source=", pos)) != std::string::npos) {
@@ -165,17 +162,17 @@ TEST(StandaloneExporterTest, WriteStepCreatesExpectedFiles) {
 
   // All three agents must show up across the piece files, however many
   // OpenMP threads happened to split the work.
-  EXPECT_EQ(3u, SumNumberOfPoints(viz_dir, "agents_0_p"));
+  EXPECT_EQ(3u, SumNumberOfPoints(out_dir, "Cell-0_"));
 }
 
 // -----------------------------------------------------------------------------
-TEST(StandaloneExporterTest, WriteStepExportsAdditionalDataMembers) {
+TEST(StandaloneExporterTest, WriteAgentsExportsAdditionalDataMembers) {
   // The members to export come from Param::visualize_agents, as they would
   // from a [[visualize_agent]] block in bdm.toml or bdm.json.
   Simulation sim(TEST_NAME, [](Param* param) {
     param->visualize_agents["StandaloneTestCell"] = {"extra_field_"};
   });
-  std::string viz_dir = FreshVizDir(&sim);
+  std::string out_dir = FreshOutputDir(&sim);
   auto* rm = sim.GetResourceManager();
 
   auto* cell = new StandaloneTestCell();
@@ -183,18 +180,18 @@ TEST(StandaloneExporterTest, WriteStepExportsAdditionalDataMembers) {
   cell->extra_field_ = 42;
   rm->AddAgent(cell);
 
-  StandaloneExporter exporter(viz_dir);
+  StandaloneExporter exporter(out_dir);
 
-  exporter.WriteStep();
+  exporter.WriteAgents(0);
 
-  EXPECT_TRUE(FileExists(Concat(viz_dir, "/agents_0.pvtu")));
-  std::string pvtu = ReadFile(Concat(viz_dir, "/agents_0.pvtu"));
+  EXPECT_TRUE(FileExists(Concat(out_dir, "/StandaloneTestCell-0.pvtu")));
+  std::string pvtu = ReadFile(Concat(out_dir, "/StandaloneTestCell-0.pvtu"));
   EXPECT_NE(std::string::npos, pvtu.find("Name=\"extra_field_\""));
 
   bool found_in_piece = false;
-  for (const auto& entry : std::filesystem::directory_iterator(viz_dir)) {
+  for (const auto& entry : std::filesystem::directory_iterator(out_dir)) {
     const std::string name = entry.path().filename().string();
-    if (name.rfind("agents_0_p", 0) == 0 &&
+    if (name.rfind("StandaloneTestCell-0_", 0) == 0 &&
         ReadFile(entry.path().string()).find("Name=\"extra_field_\"") !=
             std::string::npos) {
       found_in_piece = true;
@@ -204,7 +201,34 @@ TEST(StandaloneExporterTest, WriteStepExportsAdditionalDataMembers) {
 }
 
 // -----------------------------------------------------------------------------
-TEST(StandaloneExporterTest, WriteDiffusionStepCreatesExpectedFiles) {
+/// As in the ParaView adaptor, each listed type gets its own files with only
+/// the agents of exactly that type, and agents of other types are skipped.
+TEST(StandaloneExporterTest, WriteAgentsWritesOneSetPerType) {
+  Simulation sim(TEST_NAME, [](Param* param) {
+    param->visualize_agents["Cell"] = {};
+    param->visualize_agents["StandaloneTestCell"] = {"extra_field_"};
+  });
+  std::string out_dir = FreshOutputDir(&sim);
+  auto* rm = sim.GetResourceManager();
+
+  rm->AddAgent(new Cell({0, 0, 0}));
+  rm->AddAgent(new Cell({1, 0, 0}));
+  auto* cell = new StandaloneTestCell();
+  cell->SetPosition({2, 0, 0});
+  rm->AddAgent(cell);
+
+  StandaloneExporter exporter(out_dir);
+  exporter.WriteAgents(7);
+
+  EXPECT_EQ(2u, CountPvtuFiles(out_dir));
+  EXPECT_EQ(2u, SumNumberOfPoints(out_dir, "Cell-7_"));
+  EXPECT_EQ(1u, SumNumberOfPoints(out_dir, "StandaloneTestCell-7_"));
+  EXPECT_EQ(std::string::npos,
+            ReadFile(Concat(out_dir, "/Cell-7.pvtu")).find("extra_field_"));
+}
+
+// -----------------------------------------------------------------------------
+TEST(StandaloneExporterTest, WriteDiffusionCreatesExpectedFiles) {
   // Param is only mutable through the pointer the Simulation constructor
   // hands to this callback; GetParam() returns a const Param* afterwards.
   auto set_param = [](auto* param) {
@@ -222,21 +246,21 @@ TEST(StandaloneExporterTest, WriteDiffusionStepCreatesExpectedFiles) {
   // DiffusionGrid::Initialize() reads its bounds from the environment, which
   // only has a valid world box after at least one Update() call.
   sim.GetEnvironment()->Update();
-  std::string viz_dir = FreshVizDir(&sim);
+  std::string out_dir = FreshOutputDir(&sim);
   auto* rm = sim.GetResourceManager();
 
   enum Substances { kNa };
   ModelInitializer::DefineSubstance(kNa, "Na", 0.05, 0, 5);
   rm->GetDiffusionGrid(kNa)->Initialize();
 
-  StandaloneExporter exporter(viz_dir);
-  exporter.WriteDiffusionStep();
+  StandaloneExporter exporter(out_dir);
+  exporter.WriteDiffusion(0);
 
-  std::size_t pieces = CountFilesWithPrefix(viz_dir, "diffusion_Na_0_p");
+  std::size_t pieces = CountFilesWithPrefix(out_dir, "Na-0_");
   EXPECT_GT(pieces, 0u);
-  EXPECT_TRUE(FileExists(Concat(viz_dir, "/diffusion_Na_0.pvti")));
+  EXPECT_TRUE(FileExists(Concat(out_dir, "/Na-0.pvti")));
 
-  std::string pvti = ReadFile(Concat(viz_dir, "/diffusion_Na_0.pvti"));
+  std::string pvti = ReadFile(Concat(out_dir, "/Na-0.pvti"));
   EXPECT_NE(std::string::npos, pvti.find("Concentration"));
   EXPECT_NE(std::string::npos, pvti.find("Gradient"));
 }
@@ -256,15 +280,16 @@ TEST(StandaloneAdaptorTest, VisualizeHonorsExportGate) {
   Simulation sim(TEST_NAME, [&](Param* p) {
     param = p;
     param->export_visualization = false;
+    param->visualize_agents["Cell"] = {};
   });
-  std::string viz_dir = FreshVizDir(&sim);
+  std::string out_dir = FreshOutputDir(&sim);
   auto* rm = sim.GetResourceManager();
   rm->AddAgent(new Cell({0, 0, 0}));
 
   StandaloneAdaptor adaptor;
   adaptor.Visualize();  // lazy-init only; export disabled -> no write
-  EXPECT_TRUE(std::filesystem::exists(viz_dir));
-  EXPECT_EQ(0u, CountAgentsPvtuFiles(viz_dir));
+  EXPECT_TRUE(std::filesystem::exists(out_dir));
+  EXPECT_EQ(0u, CountPvtuFiles(out_dir));
 
   sim.GetScheduler()->Simulate(1);  // GetSimulatedSteps() -> 1
   sim.GetScheduler()->Simulate(1);  // GetSimulatedSteps() -> 2
@@ -273,15 +298,17 @@ TEST(StandaloneAdaptorTest, VisualizeHonorsExportGate) {
   param->visualization_interval = 2;
 
   adaptor.Visualize();  // step 2, 2 % 2 == 0 -> writes
-  EXPECT_EQ(1u, CountAgentsPvtuFiles(viz_dir));
+  EXPECT_EQ(1u, CountPvtuFiles(out_dir));
+  EXPECT_TRUE(FileExists(Concat(out_dir, "/Cell-2.pvtu")));
 
   sim.GetScheduler()->Simulate(1);  // -> 3
   adaptor.Visualize();              // 3 % 2 != 0 -> no write
-  EXPECT_EQ(1u, CountAgentsPvtuFiles(viz_dir));
+  EXPECT_EQ(1u, CountPvtuFiles(out_dir));
 
   sim.GetScheduler()->Simulate(1);  // -> 4
   adaptor.Visualize();              // 4 % 2 == 0 -> writes
-  EXPECT_EQ(2u, CountAgentsPvtuFiles(viz_dir));
+  EXPECT_EQ(2u, CountPvtuFiles(out_dir));
+  EXPECT_TRUE(FileExists(Concat(out_dir, "/Cell-4.pvtu")));
 }
 
 }  // namespace bdm

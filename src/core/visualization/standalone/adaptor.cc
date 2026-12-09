@@ -40,50 +40,29 @@ StandaloneAdaptor::StandaloneAdaptor() = default;
 StandaloneAdaptor::~StandaloneAdaptor() { delete exporter_; }
 
 // -----------------------------------------------------------------------------
-/// Called by VisualizationOp every simulation step (but see the interval
-/// guard below).  Two-phase design:
+/// Called by VisualizationOp every simulation step. Like the ParaView adaptor,
+/// it writes to the simulation's output directory, only when
+/// export_visualization is set and the step is a multiple of
+/// visualization_interval, and names the files after the simulation step.
 ///
-///  Phase 1 — lazy initialisation (runs only on the very first call):
-///    Creates the output sub-directory "viz/" inside the simulation's output
-///    directory and allocates the StandaloneExporter.  This is deferred
-///    to the first Visualize() call rather than done in the constructor
-///    because sim->GetOutputDir() is only valid after the scheduler has
-///    started and created the directory.
-///
-///  Phase 2 — I/O gate (runs every call):
-///    Checks two conditions before performing any disk I/O:
-///      1. param->export_visualization must be true  (bdm.toml: export = true)
-///      2. The current step must be divisible by visualization_interval
-///         (bdm.toml: interval = N)
-///    This mirrors the gating logic in ParaviewAdaptor so that both adaptors
-///    write files at exactly the same simulation steps.
+/// The exporter is created on the first call, not in the constructor, because
+/// it looks up the agent classes listed in the parameters of the active
+/// simulation.
 void StandaloneAdaptor::Visualize() {
   auto* sim = Simulation::GetActive();
   auto* param = sim->GetParam();
 
-  // ----- Phase 1: lazy init ------------------------------------------------
   if (!initialized_) {
-    // Append "/viz" so visualization files are isolated from other output
-    // (ROOT analysis files, logs, etc.) in the same output directory.
-    std::string out_dir = sim->GetOutputDir() + "/viz";
-    // create_directories is equivalent to "mkdir -p": it succeeds even if
-    // intermediate directories already exist.
-    std::filesystem::create_directories(out_dir);
-    exporter_ = new StandaloneExporter(out_dir);
+    std::filesystem::create_directories(sim->GetOutputDir());
+    exporter_ = new StandaloneExporter(sim->GetOutputDir());
     initialized_ = true;
   }
 
-  // ----- Phase 2: I/O gate -------------------------------------------------
-  // GetSimulatedSteps() returns the total number of steps completed so far
-  // (incremented by the scheduler after each step, before Visualize is called).
   uint64_t total_steps = sim->GetScheduler()->GetSimulatedSteps();
   if (param->export_visualization &&
       (total_steps % param->visualization_interval == 0)) {
-    // Write all agent positions and per-agent scalar/vector attributes.
-    exporter_->WriteStep();
-    // Write concentration and gradient fields for every diffusion substance
-    // listed under [[visualize_diffusion]] in bdm.toml.
-    exporter_->WriteDiffusionStep();
+    exporter_->WriteAgents(total_steps);
+    exporter_->WriteDiffusion(total_steps);
   }
 }
 

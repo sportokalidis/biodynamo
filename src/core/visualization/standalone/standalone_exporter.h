@@ -12,34 +12,23 @@
 //
 // -----------------------------------------------------------------------------
 //
-// StandaloneExporter: writes VTK XML visualization files (.vtu/.pvtu for
-// agents; .vti/.pvti for diffusion) using only the C++ standard library —
-// no VTK, no ParaView dependency.
+// StandaloneExporter writes VTK XML visualization files with the C++ standard
+// library only: no VTK, no ParaView.
 //
-// Two kinds of output are produced per exported time step:
+// Files are written to the simulation's output directory and named as the
+// ParaView adaptor names them, for each exported simulation step <step>:
 //
-//  Agents    →  agents_{step}_p{p}.vtu  +  agents_{step}.pvtu
-//  Diffusion →  diffusion_{name}_{step}_p{p}.vti  +
-//               diffusion_{name}_{step}.pvti
+//   Agents, one set per type listed in visualize_agents:
+//     <Type>-<step>.pvtu    index
+//     <Type>-<step>_<p>.vtu piece p (UnstructuredGrid)
+//   Diffusion, one set per grid listed in visualize_diffusion:
+//     <Name>-<step>.pvti    index
+//     <Name>-<step>_<p>.vti piece p (ImageData, one Z slab)
 //
-// Agent files use the VTK "appended raw binary" layout (UnstructuredGrid):
-//   • An XML header declares data arrays and their byte offsets.
-//   • A binary AppendedData block holds the raw array bytes.
-//   • Each array is preceded by a 4-byte UInt32 giving its byte length.
-//
-// Diffusion files use VTK ImageData (.vti / .pvti):
-//   • The uniform Cartesian grid is described by three numbers: Origin,
-//     Spacing, and Extent — no explicit geometry arrays.
-//   • Concentration and gradient are stored as PointData, one value per
-//     diffusion box centre, using the same appended binary layout.
-//
-// Parallelism strategy:
-//   Agent export   — agents are partitioned into equal slices; each OpenMP
-//                    thread writes one slice to its own .vtu piece file.
-//   Diffusion export — the 3-D grid is sliced into horizontal Z-slabs; each
-//                    thread writes one slab to its own .vti piece file.
-//   Parallel index files (.pvtu / .pvti) are always written on the main
-//   thread after all piece files are complete.
+// Pieces use the "appended raw" layout: an XML header declares each array and
+// its byte offset, and a binary AppendedData block holds the arrays, each
+// preceded by its length as a 4-byte UInt32. Pieces are written in parallel,
+// one per thread at most; index files are written after them.
 //
 // -----------------------------------------------------------------------------
 
@@ -47,78 +36,72 @@
 #define CORE_VISUALIZATION_STANDALONE_STANDALONE_EXPORTER_H_
 
 #include <cstddef>
+#include <cstdint>
 #include <string>
 #include <vector>
 
+class TClass;
+
 namespace bdm {
 
-// -----------------------------------------------------------------------------
+class Agent;
+
 /// Writes VTK XML visualization files without linking against VTK or ParaView.
 ///
 /// One instance is owned by StandaloneAdaptor for the lifetime of the
-/// simulation.  WriteStep() and WriteDiffusionStep() are called together
-/// once per exported time step.
-// -----------------------------------------------------------------------------
+/// simulation. WriteAgents() and WriteDiffusion() are called once per
+/// exported simulation step.
 class StandaloneExporter {
  public:
-  /// @param output_dir  Absolute path to the directory where all output files
-  ///                    will be written.  Must exist before any Write call.
+  /// @param output_dir Directory where all files are written. It must exist
+  ///                   before the first Write call.
+  /// Looks up the class of every agent type listed in
+  /// Param::visualize_agents, and stops the simulation if one is not found.
   explicit StandaloneExporter(const std::string& output_dir);
   ~StandaloneExporter();
 
-  /// Export all agents for the current time step.
+  /// Export the agents of each type listed in Param::visualize_agents, for
+  /// simulation step `step`. Only agents of exactly that type are exported,
+  /// as in the ParaView adaptor.
   ///
-  /// Produces per-thread piece files (agents_{step}_p{p}.vtu) and a
-  /// parallel index file (agents_{step}.pvtu).
-  ///
-  /// Per-agent data written:
-  ///   Cell_ID   — unique 64-bit agent identifier (always)
-  ///   Diameter  — agent diameter (always)
-  ///   <extra>   — the scalar members listed in Param::visualize_agents,
-  ///               read via ROOT TDataMember reflection
-  void WriteStep();
+  /// Per agent: position, Cell_ID (the index of its AgentUid), Diameter, and
+  /// the scalar data members listed for its type, read through ROOT's
+  /// dictionary.
+  void WriteAgents(uint64_t step);
 
-  /// Export diffusion grids for every substance listed under
-  /// [[visualize_diffusion]] in bdm.toml.
-  ///
-  /// Delegates to WriteDiffusionStepVti(), which produces per-thread Z-slab
-  /// VTI piece files (diffusion_{name}_{step}_p{p}.vti) and a parallel index
-  /// file (diffusion_{name}_{step}.pvti).
-  ///
-  /// The uniform grid is encoded as VTK ImageData (Origin, Spacing, Extent —
-  /// no explicit geometry arrays).  PointData stores concentration and/or
-  /// gradient at box centres, one value per diffusion box.
-  ///
-  /// Also increments the internal step counter so that agent and diffusion
-  /// files for the same exported step always share the same filename suffix.
-  void WriteDiffusionStep();
+  /// Export each diffusion grid listed in Param::visualize_diffusion, for
+  /// simulation step `step`, with its concentration and/or gradient as
+  /// PointData at the box centres.
+  void WriteDiffusion(uint64_t step);
 
  private:
-  /// Directory where all output files are written.
+  /// An agent type from Param::visualize_agents.
+  struct AgentType {
+    std::string name;                  ///< as listed, used in file names
+    TClass* tclass;                    ///< its class in ROOT's dictionary
+    std::vector<std::string> members;  ///< extra data members to export
+  };
+
+  /// Directory where all files are written.
   std::string output_dir_;
 
-  /// Monotonically increasing counter used as the filename suffix.
-  /// Incremented at the end of WriteDiffusionStep() (after both agent and
-  /// diffusion files are written) so both file families share the same N.
-  int step_ = 0;
+  /// The agent types to export, looked up once in the constructor.
+  std::vector<AgentType> agent_types_;
 
-  /// Scalar member names from Param::visualize_agents, read once in the
-  /// constructor.
-  std::vector<std::string> extra_members_;
+  /// Write the pieces and the index of one agent type.
+  void WriteAgentType(const AgentType& type, const std::vector<Agent*>& agents,
+                      uint64_t step) const;
 
-  /// Write the parallel agent index file (agents_{step}.pvtu).
-  void WritePvtu(int pieces) const;
+  /// Write the index file of one agent type (<prefix>.pvtu).
+  void WriteAgentsIndex(const AgentType& type, const std::string& prefix,
+                        uint64_t pieces) const;
 
-  /// Write VTI piece files + PVTI index for all diffusion substances.
-  /// Uses VTK ImageData (PointData at box centres, no explicit geometry).
-  void WriteDiffusionStepVti();
-
-  /// Write the VTI parallel index file for one diffusion substance.
-  void WriteDiffusionPvti(const std::string& name, bool has_concentration,
-                          bool has_gradient, std::size_t nx, std::size_t ny,
-                          std::size_t nz, double ox, double oy, double oz,
-                          double spacing, int pieces,
-                          std::size_t boxes_per_piece) const;
+  /// Write the index file of one diffusion grid (<prefix>.pvti).
+  void WriteDiffusionIndex(const std::string& prefix, bool has_concentration,
+                           bool has_gradient, std::size_t nx, std::size_t ny,
+                           std::size_t nz, double ox, double oy, double oz,
+                           double spacing, uint64_t pieces,
+                           std::size_t boxes_per_piece) const;
 };
 
 }  // namespace bdm

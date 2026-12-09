@@ -38,15 +38,15 @@ run_cmake_simulation "${demo_dir}/${demo_name}"
 
 # Beyond run_cmake_simulation's "Simulation completed successfully!" check,
 # verify the standalone exporter actually produced its output files.
-if ! find "${demo_dir}/${demo_name}" -name "agents_*.pvtu" -print -quit \
+if ! find "${demo_dir}/${demo_name}" -name "Cell-*.pvtu" -print -quit \
     | grep -q .; then
-  echo "standalone_visualization demo did not produce any agents_*.pvtu file"
+  echo "standalone_visualization demo did not produce any Cell-*.pvtu file"
   exit 1
 fi
-if ! find "${demo_dir}/${demo_name}" -name "diffusion_Kalium_*.pvti" \
+if ! find "${demo_dir}/${demo_name}" -name "Kalium-*.pvti" \
     -print -quit | grep -q .; then
   echo "standalone_visualization demo did not produce any" \
-       "diffusion_Kalium_*.pvti file"
+       "Kalium-*.pvti file"
   exit 1
 fi
 

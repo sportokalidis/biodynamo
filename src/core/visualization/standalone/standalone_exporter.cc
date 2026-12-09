@@ -16,282 +16,62 @@
 
 #include <algorithm>
 #include <fstream>
-#include <set>
 #include <sstream>
+#include <typeinfo>
+#include <unordered_map>
 #include <vector>
 
-// ROOT reflection — used only by ReadScalarMember to locate data member
-// offsets at runtime without a compile-time dependency on user agent types.
+// ROOT's dictionary: agent classes by name, and data member offsets.
 #include "TClass.h"
 #include "TDataMember.h"
 
-#include "core/agent/agent.h"  // Agent base class, GetPosition(), GetUid()
-#include "core/diffusion/diffusion_grid.h"  // DiffusionGrid, GetAllConcentrations()
-#include "core/param/param.h"               // Param::VisualizeDiffusion
-#include "core/resource_manager.h"  // ForEachAgent(), GetDiffusionGrid()
-#include "core/simulation.h"        // Simulation::GetActive()
-#include "core/util/thread_info.h"  // GetMaxThreads()
+#include "core/agent/agent.h"
+#include "core/diffusion/diffusion_grid.h"
+#include "core/param/param.h"
+#include "core/resource_manager.h"
+#include "core/simulation.h"
+#include "core/util/jit.h"  // FindClassSlow
+#include "core/util/log.h"
+#include "core/util/string.h"
+#include "core/util/thread_info.h"
 
 namespace bdm {
 
-// Forward declaration — defined later in this translation unit.
-static bool ReadScalarMember(const Agent* agent, const std::string& name,
-                             double* out);
+namespace {
 
-// -----------------------------------------------------------------------------
-/// Data members to export for every agent, from Param::visualize_agents
-/// (the additional_data_members of each [[visualize_agent]] block, whether
-/// set in bdm.toml, bdm.json or in code). The sets of all listed agent types
-/// are merged, in sorted order, because all agents are written to one file.
-static std::vector<std::string> AdditionalMembers(const Param* param) {
-  std::set<std::string> names;
-  for (const auto& entry : param->visualize_agents) {
-    names.insert(entry.second.begin(), entry.second.end());
+/// The class of agent type `name` in ROOT's dictionary. Stops the simulation
+/// if there is none, or several in different namespaces.
+TClass* FindAgentClass(const std::string& name) {
+  auto classes = FindClassSlow(name);
+  if (classes.empty()) {
+    Log::Fatal("StandaloneExporter",
+               Concat("Could not find the agent class '", name,
+                      "' listed in visualize_agents."));
+  } else if (classes.size() > 1) {
+    std::stringstream list;
+    for (auto* c : classes) {
+      list << c->GetName() << "\n";
+    }
+    Log::Fatal(
+        "StandaloneExporter",
+        Concat("Found several classes named '", name,
+               "'. Add the namespace in visualize_agents:\n", list.str()));
   }
-  return {names.begin(), names.end()};
+  return classes[0];
 }
 
-// -----------------------------------------------------------------------------
-StandaloneExporter::StandaloneExporter(const std::string& output_dir)
-    : output_dir_(output_dir),
-      extra_members_(AdditionalMembers(Simulation::GetActive()->GetParam())) {}
-
-// -----------------------------------------------------------------------------
-StandaloneExporter::~StandaloneExporter() = default;
-
-// -----------------------------------------------------------------------------
-/// Export all agents for the current simulation step.
-///
-/// Each agent is represented as a VTK_VERTEX cell (type 1): a degenerate
-/// zero-dimensional cell with exactly one node.  This means
-///   NumberOfPoints == NumberOfCells
-/// and the connectivity array is the trivial identity [0, 1, 2, …, n-1].
-///
-/// All per-agent attributes are stored as PointData because VTK_VERTEX cells
-/// collapse point and cell concepts — each "cell" is a single labelled point.
-///
-/// Fields exported:
-///   Cell_ID   — always (unique 64-bit identifier)
-///   Diameter  — always (fundamental geometry)
-///   <extra>   — the members listed in Param::visualize_agents (cached in
-///               extra_members_).
-///   Mass, Volume, TractionForce are NOT exported by default; users who need
-///   them can list "mass_", "volume_" etc. in additional_data_members.
-///
-/// The agent list is partitioned into equal-sized slices; each OpenMP thread
-/// writes exactly one .vtu piece file.  All data arrays are pre-extracted into
-/// flat contiguous vectors before the parallel loop so each thread works on
-/// read-only slices — no mutexes needed.
-///
-/// step_ is NOT incremented here.  WriteDiffusionStep() increments it after
-/// writing diffusion files so both file families share the same suffix N.
-void StandaloneExporter::WriteStep() {
-  auto* sim = Simulation::GetActive();
-  auto* rm = sim->GetResourceManager();
-
-  // ── Collect per-agent data into flat arrays ──────────────────────────────
-  //
-  // Flat vectors (not vector-of-structs) allow each parallel thread to slice
-  // out its range with a single pointer arithmetic operation.
-  std::vector<Agent*> agents;
-  std::vector<double> points;  // interleaved x,y,z for all agents
-  std::vector<uint64_t> ids;   // unique agent identifier (UID index)
-
-  rm->ForEachAgent([&](Agent* a) {
-    agents.push_back(a);
-    const auto& pos = a->GetPosition();
-    points.push_back(pos[0]);
-    points.push_back(pos[1]);
-    points.push_back(pos[2]);
-    ids.push_back(a->GetUid().GetIndex());
-  });
-
-  const size_t n = ids.size();
-
-  // ── Extract Diameter ──────────────────────────────────────────────────────
-  std::vector<double> diam(n);
-  for (size_t i = 0; i < n; ++i)
-    diam[i] = agents[i]->GetDiameter();
-
-  // ── Read user-defined extra scalar fields via ROOT reflection ─────────────
-  //
-  // extra_members_ was read from Param once in the constructor.
-  // ReadScalarMember uses TDataMember::GetOffset() to
-  // locate each field in the actual derived type at runtime.
-  std::vector<std::vector<double>> extra_vals(extra_members_.size());
-  for (size_t f = 0; f < extra_members_.size(); ++f) {
-    extra_vals[f].resize(n);
-    for (size_t i = 0; i < n; ++i) {
-      double val = 0.0;
-      ReadScalarMember(agents[i], extra_members_[f], &val);
-      extra_vals[f][i] = val;
-    }
-  }
-
-  // ── Compute piece partition ───────────────────────────────────────────────
-  auto* tinfo = ThreadInfo::GetInstance();
-  uint64_t max_threads = tinfo->GetMaxThreads();
-  uint64_t num_pieces =
-      std::max<uint64_t>(1, std::min<uint64_t>(max_threads, n));
-  uint64_t per_piece = (n + num_pieces - 1) / num_pieces;  // ceiling division
-
-// ── Write one .vtu file per piece in parallel ─────────────────────────────
-#pragma omp parallel for schedule(static, 1)
-  for (uint64_t p = 0; p < num_pieces; ++p) {
-    uint64_t begin = p * per_piece;
-    if (begin >= n)
-      continue;
-    uint64_t count = std::min<uint64_t>(per_piece, n - begin);
-
-    std::ostringstream vtu_name;
-    vtu_name << output_dir_ << "/agents_" << step_ << "_p" << p << ".vtu";
-    std::ofstream vtu(vtu_name.str(), std::ios::binary);
-
-    // header_type="UInt32" means each appended array is preceded by a 4-byte
-    // length field (not 8-byte), keeping the per-array overhead minimal.
-    vtu << "<?xml version=\"1.0\"?>\n";
-    vtu << "<VTKFile type=\"UnstructuredGrid\" version=\"0.1\""
-           " byte_order=\"LittleEndian\" header_type=\"UInt32\">\n";
-    vtu << "  <UnstructuredGrid>\n";
-    vtu << "    <Piece NumberOfPoints=\"" << count << "\" NumberOfCells=\""
-        << count << "\">\n";
-    vtu << "      <PointData>\n";
-
-    // The VTK "appended raw" format separates metadata (XML tags with offsets)
-    // from binary payloads.  All byte offsets must be known before writing
-    // any XML, so we collect (tag, size, data_ptr) entries first.
-    // offset is the byte position of the 4-byte length prefix in the binary
-    // block; the actual payload starts at offset+4.
-    struct ArrayMeta {
-      std::string tag;
-      uint32_t nbytes;
-      const char* data;
-    };
-    std::vector<ArrayMeta> metas;
-    uint32_t offset = 0;
-
-    auto append_array = [&](const std::string& type, const std::string& name,
-                            int components, const void* buf, size_t elems,
-                            size_t elem_size) {
-      uint32_t bytes = static_cast<uint32_t>(elems * components * elem_size);
-      std::ostringstream tag;
-      tag << "        <DataArray type=\"" << type << "\" Name=\"" << name
-          << "\" NumberOfComponents=\"" << components
-          << "\" format=\"appended\" offset=\"" << offset << "\"/>\n";
-      metas.push_back({tag.str(), bytes, reinterpret_cast<const char*>(buf)});
-      offset += 4 + bytes;
-    };
-
-    // Slices into the pre-extracted flat arrays using `begin` as the offset.
-    // No data is copied — the pointers reference the original buffers.
-    append_array("UInt64", "Cell_ID", 1, &ids[begin], count, sizeof(uint64_t));
-    append_array("Float64", "Diameter", 1, &diam[begin], count, sizeof(double));
-    for (size_t f = 0; f < extra_members_.size(); ++f)
-      append_array("Float64", extra_members_[f], 1, &extra_vals[f][begin],
-                   count, sizeof(double));
-
-    for (auto& m : metas)
-      vtu << m.tag;
-    vtu << "      </PointData>\n";
-
-    vtu << "      <Points>\n";
-    {
-      std::ostringstream tag;
-      tag << "        <DataArray type=\"Float64\" NumberOfComponents=\"3\""
-             " format=\"appended\" offset=\""
-          << offset << "\"/>\n";
-      vtu << tag.str();
-      metas.push_back({"", static_cast<uint32_t>(count * 3 * sizeof(double)),
-                       reinterpret_cast<const char*>(&points[begin * 3])});
-      offset += 4 + static_cast<uint32_t>(count * 3 * sizeof(double));
-    }
-    vtu << "      </Points>\n";
-
-    // VTK_VERTEX (type code 1) is a 0-D cell with one node.
-    // Connectivity: identity [0,1,…,count-1].
-    // Offsets: cumulative [1,2,3,…,count].
-    // Types: all 1 (VTK_VERTEX).
-    std::vector<int32_t> conn(count), offs(count);
-    std::vector<uint8_t> types_arr(count);
-    for (uint64_t i = 0; i < count; ++i) {
-      conn[i] = static_cast<int32_t>(i);
-      offs[i] = static_cast<int32_t>(i + 1);
-      types_arr[i] = 1;
-    }
-
-    vtu << "      <Cells>\n";
-    {
-      std::ostringstream tag;
-      tag << "        <DataArray type=\"Int32\" Name=\"connectivity\""
-             " format=\"appended\" offset=\""
-          << offset << "\"/>\n";
-      vtu << tag.str();
-      metas.push_back({"", static_cast<uint32_t>(count * sizeof(int32_t)),
-                       reinterpret_cast<const char*>(conn.data())});
-      offset += 4 + static_cast<uint32_t>(count * sizeof(int32_t));
-    }
-    {
-      std::ostringstream tag;
-      tag << "        <DataArray type=\"Int32\" Name=\"offsets\""
-             " format=\"appended\" offset=\""
-          << offset << "\"/>\n";
-      vtu << tag.str();
-      metas.push_back({"", static_cast<uint32_t>(count * sizeof(int32_t)),
-                       reinterpret_cast<const char*>(offs.data())});
-      offset += 4 + static_cast<uint32_t>(count * sizeof(int32_t));
-    }
-    {
-      std::ostringstream tag;
-      tag << "        <DataArray type=\"UInt8\" Name=\"types\""
-             " format=\"appended\" offset=\""
-          << offset << "\"/>\n";
-      vtu << tag.str();
-      metas.push_back({"", static_cast<uint32_t>(count * sizeof(uint8_t)),
-                       reinterpret_cast<const char*>(types_arr.data())});
-      offset += 4 + static_cast<uint32_t>(count * sizeof(uint8_t));
-    }
-    vtu << "      </Cells>\n";
-
-    vtu << "    </Piece>\n";
-    vtu << "  </UnstructuredGrid>\n";
-
-    // Each array in the AppendedData block: [4-byte UInt32 length][raw bytes].
-    // Offsets in the XML header are byte positions relative to the character
-    // immediately after the sentinel "_".
-    vtu << "  <AppendedData encoding=\"raw\">\n_";
-    for (auto& m : metas) {
-      uint32_t sz = m.nbytes;
-      vtu.write(reinterpret_cast<const char*>(&sz), sizeof(uint32_t));
-      vtu.write(m.data, sz);
-    }
-    vtu << "\n  </AppendedData>\n</VTKFile>\n";
-    vtu.close();
-  }
-
-  // step_ is NOT incremented here — WriteDiffusionStep() does it after both
-  // file families are written so agents_{N} and diffusion_{name}_{N} always
-  // share the same N.
-  WritePvtu(static_cast<int>(num_pieces));
-}
-
-// -----------------------------------------------------------------------------
-/// Read one scalar numeric data member from an agent object using ROOT's
-/// runtime reflection API.
-///
-/// TClass::GetClass(typeid(*agent)) resolves the actual derived type (e.g.
-/// "MyCell"), not the base class, so user-defined fields on custom agent
-/// subclasses are found correctly.
-///
-/// TDataMember::GetOffset() returns the byte offset of the field — equivalent
-/// to offsetof() but computed at runtime from the ROOT dictionary.
-static bool ReadScalarMember(const Agent* agent, const std::string& name,
-                             double* out) {
+/// Read one scalar numeric data member of `agent` through ROOT's dictionary.
+/// Returns false if the member does not exist or has another type.
+bool ReadScalarMember(const Agent* agent, const std::string& name,
+                      double* out) {
   TClass* cls = TClass::GetClass(typeid(*agent));
-  if (!cls)
+  if (!cls) {
     return false;
+  }
   TDataMember* dm = cls->GetDataMember(name.c_str());
-  if (!dm)
+  if (!dm) {
     return false;
+  }
 
   const char* addr = reinterpret_cast<const char*>(agent) + dm->GetOffset();
   std::string tname = dm->GetTypeName();
@@ -316,16 +96,196 @@ static bool ReadScalarMember(const Agent* agent, const std::string& name,
   return false;
 }
 
+/// Split `n` items into at most `max_pieces` pieces of `per_piece` items
+/// each (the last may be smaller), with no empty piece. Zero items still
+/// give one (empty) piece, so that every index file has a piece.
+void Partition(uint64_t n, uint64_t max_pieces, uint64_t* pieces,
+               uint64_t* per_piece) {
+  uint64_t p = std::max<uint64_t>(1, std::min<uint64_t>(max_pieces, n));
+  *per_piece = std::max<uint64_t>(1, (n + p - 1) / p);
+  *pieces = std::max<uint64_t>(1, (n + *per_piece - 1) / *per_piece);
+}
+
+}  // namespace
+
 // -----------------------------------------------------------------------------
-/// Write the parallel agent index file (agents_{step}.pvtu).
+StandaloneExporter::StandaloneExporter(const std::string& output_dir)
+    : output_dir_(output_dir) {
+  auto* param = Simulation::GetActive()->GetParam();
+  for (const auto& entry : param->visualize_agents) {
+    agent_types_.push_back(
+        {entry.first, FindAgentClass(entry.first),
+         std::vector<std::string>(entry.second.begin(), entry.second.end())});
+  }
+}
+
+// -----------------------------------------------------------------------------
+StandaloneExporter::~StandaloneExporter() = default;
+
+// -----------------------------------------------------------------------------
+void StandaloneExporter::WriteAgents(uint64_t step) {
+  if (agent_types_.empty()) {
+    return;
+  }
+
+  // Sort the agents by exact type in one pass.
+  std::unordered_map<TClass*, size_t> index;
+  for (size_t t = 0; t < agent_types_.size(); ++t) {
+    index[agent_types_[t].tclass] = t;
+  }
+  std::vector<std::vector<Agent*>> agents(agent_types_.size());
+  auto* rm = Simulation::GetActive()->GetResourceManager();
+  rm->ForEachAgent([&](Agent* a) {
+    auto it = index.find(TClass::GetClass(typeid(*a)));
+    if (it != index.end()) {
+      agents[it->second].push_back(a);
+    }
+  });
+
+  for (size_t t = 0; t < agent_types_.size(); ++t) {
+    WriteAgentType(agent_types_[t], agents[t], step);
+  }
+}
+
+// -----------------------------------------------------------------------------
+/// Each agent is a VTK_VERTEX cell (type 1), a cell with one point, so the
+/// number of points equals the number of cells, the connectivity is
+/// [0, 1, ..., n-1], and all per-agent values are PointData.
 ///
-/// Mirrors the PointData schema from the piece files so that ParaView can
-/// discover available fields without loading every piece.
-/// Uses extra_members_ (cached at construction) — no file I/O per call.
-void StandaloneExporter::WritePvtu(int pieces) const {
-  std::ostringstream name;
-  name << output_dir_ << "/agents_" << step_ << ".pvtu";
-  std::ofstream pvtu(name.str());
+/// The values are first copied into flat arrays; each thread then writes one
+/// contiguous slice of them to its own piece file.
+void StandaloneExporter::WriteAgentType(const AgentType& type,
+                                        const std::vector<Agent*>& agents,
+                                        uint64_t step) const {
+  const uint64_t n = agents.size();
+
+  std::vector<double> points(3 * n);  // x, y, z per agent
+  std::vector<uint64_t> ids(n);
+  std::vector<double> diam(n);
+  for (uint64_t i = 0; i < n; ++i) {
+    const auto& pos = agents[i]->GetPosition();
+    points[3 * i] = pos[0];
+    points[3 * i + 1] = pos[1];
+    points[3 * i + 2] = pos[2];
+    ids[i] = agents[i]->GetUid().GetIndex();
+    diam[i] = agents[i]->GetDiameter();
+  }
+
+  std::vector<std::vector<double>> extra_vals(type.members.size());
+  for (size_t f = 0; f < type.members.size(); ++f) {
+    extra_vals[f].resize(n);
+    for (uint64_t i = 0; i < n; ++i) {
+      double val = 0.0;
+      ReadScalarMember(agents[i], type.members[f], &val);
+      extra_vals[f][i] = val;
+    }
+  }
+
+  uint64_t num_pieces, per_piece;
+  Partition(n, ThreadInfo::GetInstance()->GetMaxThreads(), &num_pieces,
+            &per_piece);
+  const std::string prefix = Concat(type.name, "-", step);
+
+#pragma omp parallel for schedule(static, 1)
+  for (uint64_t p = 0; p < num_pieces; ++p) {
+    uint64_t begin = p * per_piece;
+    uint64_t count = std::min<uint64_t>(per_piece, n - begin);
+
+    std::ofstream vtu(Concat(output_dir_, "/", prefix, "_", p, ".vtu"),
+                      std::ios::binary);
+
+    vtu << "<?xml version=\"1.0\"?>\n";
+    vtu << "<VTKFile type=\"UnstructuredGrid\" version=\"0.1\""
+           " byte_order=\"LittleEndian\" header_type=\"UInt32\">\n";
+    vtu << "  <UnstructuredGrid>\n";
+    vtu << "    <Piece NumberOfPoints=\"" << count << "\" NumberOfCells=\""
+        << count << "\">\n";
+    vtu << "      <PointData>\n";
+
+    // All offsets must be known before the XML is written, so each array is
+    // first recorded as (tag, size, data). An offset is the position of the
+    // array's 4-byte length in the appended block; its data follows it.
+    struct ArrayMeta {
+      std::string tag;
+      uint32_t nbytes;
+      const char* data;
+    };
+    std::vector<ArrayMeta> metas;
+    uint32_t offset = 0;
+
+    auto append_array = [&](const std::string& atype, const std::string& name,
+                            int components, const void* buf, uint64_t elems,
+                            size_t elem_size) {
+      uint32_t bytes = static_cast<uint32_t>(elems * components * elem_size);
+      std::ostringstream tag;
+      tag << "        <DataArray type=\"" << atype << "\"";
+      if (!name.empty()) {
+        tag << " Name=\"" << name << "\"";
+      }
+      tag << " NumberOfComponents=\"" << components
+          << "\" format=\"appended\" offset=\"" << offset << "\"/>\n";
+      metas.push_back({tag.str(), bytes, reinterpret_cast<const char*>(buf)});
+      offset += 4 + bytes;
+    };
+
+    append_array("UInt64", "Cell_ID", 1, ids.data() + begin, count,
+                 sizeof(uint64_t));
+    append_array("Float64", "Diameter", 1, diam.data() + begin, count,
+                 sizeof(double));
+    for (size_t f = 0; f < type.members.size(); ++f) {
+      append_array("Float64", type.members[f], 1, extra_vals[f].data() + begin,
+                   count, sizeof(double));
+    }
+    for (auto& m : metas) {
+      vtu << m.tag;
+    }
+    vtu << "      </PointData>\n";
+    size_t written = metas.size();
+
+    vtu << "      <Points>\n";
+    append_array("Float64", "", 3, points.data() + 3 * begin, count,
+                 sizeof(double));
+    vtu << metas.back().tag;
+    vtu << "      </Points>\n";
+
+    std::vector<int32_t> conn(count), offs(count);
+    std::vector<uint8_t> types(count, 1);  // VTK_VERTEX
+    for (uint64_t i = 0; i < count; ++i) {
+      conn[i] = static_cast<int32_t>(i);
+      offs[i] = static_cast<int32_t>(i + 1);
+    }
+    vtu << "      <Cells>\n";
+    append_array("Int32", "connectivity", 1, conn.data(), count,
+                 sizeof(int32_t));
+    append_array("Int32", "offsets", 1, offs.data(), count, sizeof(int32_t));
+    append_array("UInt8", "types", 1, types.data(), count, sizeof(uint8_t));
+    for (size_t i = written + 1; i < metas.size(); ++i) {
+      vtu << metas[i].tag;
+    }
+    vtu << "      </Cells>\n";
+    vtu << "    </Piece>\n";
+    vtu << "  </UnstructuredGrid>\n";
+
+    // Offsets count from the character right after the "_" marker.
+    vtu << "  <AppendedData encoding=\"raw\">\n_";
+    for (auto& m : metas) {
+      uint32_t sz = m.nbytes;
+      vtu.write(reinterpret_cast<const char*>(&sz), sizeof(uint32_t));
+      vtu.write(m.data, sz);
+    }
+    vtu << "\n  </AppendedData>\n</VTKFile>\n";
+  }
+
+  WriteAgentsIndex(type, prefix, num_pieces);
+}
+
+// -----------------------------------------------------------------------------
+/// The index lists the arrays of the pieces, so that a reader knows the
+/// fields without opening every piece, and the piece files.
+void StandaloneExporter::WriteAgentsIndex(const AgentType& type,
+                                          const std::string& prefix,
+                                          uint64_t pieces) const {
+  std::ofstream pvtu(Concat(output_dir_, "/", prefix, ".pvtu"));
 
   pvtu << "<?xml version=\"1.0\"?>\n";
   pvtu << "<VTKFile type=\"PUnstructuredGrid\" version=\"0.1\""
@@ -333,70 +293,46 @@ void StandaloneExporter::WritePvtu(int pieces) const {
   pvtu << "  <PUnstructuredGrid>\n";
 
   pvtu << "    <PPointData>\n";
-  pvtu << "      <PDataArray type=\"UInt64\"  Name=\"Cell_ID\""
+  pvtu << "      <PDataArray type=\"UInt64\" Name=\"Cell_ID\""
           " NumberOfComponents=\"1\"/>\n";
   pvtu << "      <PDataArray type=\"Float64\" Name=\"Diameter\""
           " NumberOfComponents=\"1\"/>\n";
-  for (const auto& field : extra_members_)
+  for (const auto& field : type.members) {
     pvtu << "      <PDataArray type=\"Float64\" Name=\"" << field
          << "\" NumberOfComponents=\"1\"/>\n";
+  }
   pvtu << "    </PPointData>\n";
 
   pvtu << "    <PPoints>\n";
   pvtu << "      <PDataArray type=\"Float64\" NumberOfComponents=\"3\"/>\n";
   pvtu << "    </PPoints>\n";
 
-  for (int i = 0; i < pieces; ++i)
-    pvtu << "    <Piece Source=\"agents_" << step_ << "_p" << i << ".vtu\"/>\n";
+  for (uint64_t i = 0; i < pieces; ++i) {
+    pvtu << "    <Piece Source=\"" << prefix << "_" << i << ".vtu\"/>\n";
+  }
 
   pvtu << "  </PUnstructuredGrid>\n</VTKFile>\n";
-  pvtu.close();
 }
 
 // -----------------------------------------------------------------------------
-/// Dispatch diffusion export to the VTI (ImageData) implementation and
-/// increment the step counter.
+/// Each grid is written as VTK ImageData: Origin at the centre of the first
+/// box, Spacing the box length, and an extent covering all box centres, so
+/// one VTK point is one diffusion box and no geometry arrays are needed.
 ///
-/// step_ is incremented here (not in WriteStep) so that agents_{N}_*.vtu and
-/// diffusion_{name}_{N}_*.vti always share the same N for the same export.
-void StandaloneExporter::WriteDiffusionStep() {
-  WriteDiffusionStepVti();
-  step_++;
-}
-
-// -----------------------------------------------------------------------------
-/// Export diffusion grids as VTK ImageData (.vti / .pvti).
-///
-/// Each diffusion substance in [[visualize_diffusion]] is written as a
-/// parallel ImageData dataset.  The grid is encoded with three scalars:
-/// Origin at the first box centre, Spacing = box length, and WholeExtent
-/// covering all N box centres per dimension.  No explicit geometry arrays
-/// (Points or Cells) are written.
-///
-/// Data is stored as PointData — one value per VTK "node", which corresponds
-/// to one BioDynaMo box centre.  This allows vtkSmartVolumeMapper to render
-/// concentration fields directly without an intermediate CellDataToPointData
-/// filter.
-///
-/// Z-slab parallelism: the grid is partitioned horizontally; each OpenMP
-/// thread writes one .vti piece file independently.
-///
-/// Piece extent convention: non-last pieces include one shared-boundary node
-/// (k_end = k_begin + k_len, the same index the next piece starts at) so
-/// that adjacent extents overlap by one node and vtkXMLPImageDataReader
-/// assembles the dataset without gaps.  The extra layer is zero-copy: the
-/// pointer simply reads one more row from the grid's own storage.
-void StandaloneExporter::WriteDiffusionStepVti() {
+/// The grid is split into Z slabs, one piece per thread at most. Every piece
+/// but the last also includes the first layer of the next one, so that the
+/// pieces share their boundary and VTK assembles them without gaps.
+void StandaloneExporter::WriteDiffusion(uint64_t step) {
   auto* sim = Simulation::GetActive();
   auto* rm = sim->GetResourceManager();
   auto* param = sim->GetParam();
 
   for (const auto& vd : param->visualize_diffusion) {
     auto* grid = rm->GetDiffusionGrid(vd.name);
-    if (!grid)
+    if (!grid) {
       continue;
+    }
 
-    // ── Grid geometry ────────────────────────────────────────────────────
     const auto num_boxes = grid->GetNumBoxesArray();  // {nx, ny, nz}
     const auto dims = grid->GetDimensions();  // {xmin,xmax,ymin,ymax,zmin,zmax}
     const auto box = grid->GetBoxLength();
@@ -405,36 +341,28 @@ void StandaloneExporter::WriteDiffusionStepVti() {
     const size_t ny = static_cast<size_t>(num_boxes[1]);
     const size_t nz = static_cast<size_t>(num_boxes[2]);
 
-    // Origin = centre of the first diffusion box so that VTK "nodes" sit
-    // exactly at BioDynaMo's box centres.
     const double ox = dims[0] + 0.5 * box;
     const double oy = dims[2] + 0.5 * box;
     const double oz = dims[4] + 0.5 * box;
 
-    // Zero-copy pointers into the grid's own concentration/gradient arrays.
-    // The DiffusionGrid object outlives all write calls in this loop.
+    // The grid stores its values Z-outer, Y-middle, X-inner, so a slab is
+    // contiguous and is written straight from the grid's own arrays.
     const real_t* conc = grid->GetAllConcentrations();
     const real_t* grad = grid->GetAllGradients();
 
-    // ── Partition the Z dimension into slabs ─────────────────────────────
-    auto* tinfo = ThreadInfo::GetInstance();
-    uint64_t max_threads = tinfo->GetMaxThreads();
-    uint64_t num_pieces = std::min<uint64_t>(
-        std::max<uint64_t>(1, nz), std::max<uint64_t>(1, max_threads));
-    uint64_t boxes_per_piece = (nz + num_pieces - 1) / num_pieces;  // ceil
+    uint64_t num_pieces, boxes_per_piece;
+    Partition(nz, ThreadInfo::GetInstance()->GetMaxThreads(), &num_pieces,
+              &boxes_per_piece);
+    const std::string prefix = Concat(vd.name, "-", step);
 
     const char* rt = (sizeof(real_t) == 4) ? "Float32" : "Float64";
 
 #pragma omp parallel for schedule(static, 1)
     for (uint64_t p = 0; p < num_pieces; ++p) {
       uint64_t k_begin = p * boxes_per_piece;
-      if (k_begin >= nz)
-        continue;
       uint64_t k_len = std::min<uint64_t>(boxes_per_piece, nz - k_begin);
 
-      // k_end is the inclusive last Z-point index written by this piece.
-      // Non-last pieces share one boundary node with the adjacent piece;
-      // the last piece ends at nz-1 and writes no extra node.
+      // k_end is the last Z layer of this piece, inclusive.
       uint64_t k_end;
       uint64_t layers;
       if (k_begin + k_len < nz) {
@@ -448,10 +376,8 @@ void StandaloneExporter::WriteDiffusionStepVti() {
       const uint64_t piece_cells =
           static_cast<uint64_t>(nx) * static_cast<uint64_t>(ny) * layers;
 
-      std::ostringstream vti_name;
-      vti_name << output_dir_ << "/diffusion_" << vd.name << "_" << step_
-               << "_p" << p << ".vti";
-      std::ofstream vti(vti_name.str(), std::ios::binary);
+      std::ofstream vti(Concat(output_dir_, "/", prefix, "_", p, ".vti"),
+                        std::ios::binary);
 
       vti << "<?xml version=\"1.0\"?>\n";
       vti << "<VTKFile type=\"ImageData\" version=\"0.1\""
@@ -485,21 +411,20 @@ void StandaloneExporter::WriteDiffusionStepVti() {
         offset_bytes += 4 + bytes;
       };
 
-      // Grid layout is Z-outer, Y-middle, X-inner, so the slab starting at
-      // k_begin is contiguous in memory: conc[k_begin*nx*ny ... ].
-      // For non-last pieces, layers = k_len+1, reading one extra row from
-      // the next slab (zero-copy, the array is always fully allocated).
       const uint64_t data_start = k_begin * static_cast<uint64_t>(nx * ny);
-      if (vd.concentration)
+      if (vd.concentration) {
         append_array(rt, "Substance Concentration", 1, &conc[data_start],
                      piece_cells, sizeof(real_t));
-      if (vd.gradient)
-        // Gradients are interleaved (gx,gy,gz per box).
+      }
+      if (vd.gradient) {
+        // Three components (gx, gy, gz) per box.
         append_array(rt, "Diffusion Gradient", 3, &grad[data_start * 3],
                      piece_cells, sizeof(real_t));
+      }
 
-      for (auto& m : metas)
+      for (auto& m : metas) {
         vti << m.tag;
+      }
       vti << "      </PointData>\n";
       vti << "    </Piece>\n";
       vti << "  </ImageData>\n";
@@ -511,34 +436,25 @@ void StandaloneExporter::WriteDiffusionStepVti() {
         vti.write(m.data, sz);
       }
       vti << "\n  </AppendedData>\n</VTKFile>\n";
-      vti.close();
     }
 
-    WriteDiffusionPvti(vd.name, vd.concentration, vd.gradient, nx, ny, nz, ox,
-                       oy, oz, box, static_cast<int>(num_pieces),
-                       static_cast<size_t>(boxes_per_piece));
+    WriteDiffusionIndex(prefix, vd.concentration, vd.gradient, nx, ny, nz, ox,
+                        oy, oz, box, num_pieces,
+                        static_cast<size_t>(boxes_per_piece));
   }
 }
 
 // -----------------------------------------------------------------------------
-/// Write the parallel VTI index file (diffusion_{name}_{step}.pvti).
-///
-/// PImageData format carries WholeExtent, Origin, and Spacing at the top
-/// level so that ParaView can reconstruct the full grid without loading
-/// individual piece files first.
-///
-/// Each <Piece> entry lists its Z-slab Extent and the path to the
-/// corresponding .vti file.  Non-last pieces share a boundary node with
-/// the adjacent piece (same convention as the piece files).
-void StandaloneExporter::WriteDiffusionPvti(
-    const std::string& name, bool has_concentration, bool has_gradient,
+/// The index carries the whole extent, origin and spacing, the arrays, and
+/// each piece's Z extent and file.
+void StandaloneExporter::WriteDiffusionIndex(
+    const std::string& prefix, bool has_concentration, bool has_gradient,
     std::size_t nx, std::size_t ny, std::size_t nz, double ox, double oy,
-    double oz, double spacing, int pieces, std::size_t boxes_per_piece) const {
+    double oz, double spacing, uint64_t pieces,
+    std::size_t boxes_per_piece) const {
   const char* rt = (sizeof(real_t) == 4) ? "Float32" : "Float64";
 
-  std::ostringstream pvti_name;
-  pvti_name << output_dir_ << "/diffusion_" << name << "_" << step_ << ".pvti";
-  std::ofstream pvti(pvti_name.str());
+  std::ofstream pvti(Concat(output_dir_, "/", prefix, ".pvti"));
 
   pvti << "<?xml version=\"1.0\"?>\n";
   pvti << "<VTKFile type=\"PImageData\" version=\"0.1\""
@@ -552,27 +468,26 @@ void StandaloneExporter::WriteDiffusionPvti(
        << "\">\n";
 
   pvti << "    <PPointData>\n";
-  if (has_concentration)
+  if (has_concentration) {
     pvti << "      <PDataArray type=\"" << rt
          << "\" Name=\"Substance Concentration\" NumberOfComponents=\"1\"/>\n";
-  if (has_gradient)
+  }
+  if (has_gradient) {
     pvti << "      <PDataArray type=\"" << rt
          << "\" Name=\"Diffusion Gradient\" NumberOfComponents=\"3\"/>\n";
+  }
   pvti << "    </PPointData>\n";
 
-  for (int i = 0; i < pieces; ++i) {
+  for (uint64_t i = 0; i < pieces; ++i) {
     size_t k0 = static_cast<size_t>(i) * boxes_per_piece;
-    size_t k1 =
-        std::min(k0 + boxes_per_piece, nz - 1);  // inclusive, shared or last
+    size_t k1 = std::min(k0 + boxes_per_piece, nz - 1);  // inclusive
     pvti << "    <Piece"
          << " Extent=\"0 " << nx - 1 << " 0 " << ny - 1 << " " << k0 << " "
          << k1 << "\""
-         << " Source=\"diffusion_" << name << "_" << step_ << "_p" << i
-         << ".vti\"/>\n";
+         << " Source=\"" << prefix << "_" << i << ".vti\"/>\n";
   }
 
   pvti << "  </PImageData>\n</VTKFile>\n";
-  pvti.close();
 }
 
 }  // namespace bdm
