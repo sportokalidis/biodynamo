@@ -319,6 +319,97 @@ function(fix_root_install_names ROOT_PREFIX)
     endforeach()
 endfunction()
 
+# The prebuilt macOS ParaView links Homebrew's python@3.9 framework by absolute
+# path in its executables and in libcatalyst-paraview. Homebrew disabled
+# python@3.9, so repoint those load commands at the Python library BioDynaMo
+# itself links (PY_LIBRARY). Both must be the same library, otherwise a process
+# using Catalyst would load two copies of libpython. Already-matching files are
+# skipped, so this is safe to run on cached installs.
+function(fix_paraview_python_install_names PV_PREFIX PY_LIBRARY)
+    if(NOT APPLE OR NOT PY_LIBRARY)
+        return()
+    endif()
+
+    # Leave user-provided ParaView installations untouched.
+    if(NOT CMAKE_THIRD_PARTY_DIR)
+        return()
+    endif()
+    string(FIND "${PV_PREFIX}" "${CMAKE_THIRD_PARTY_DIR}" BDM_PV_IN_TREE)
+    if(NOT BDM_PV_IN_TREE EQUAL 0)
+        return()
+    endif()
+
+    if(NOT PY_LIBRARY MATCHES "(\\.dylib|/Python)$")
+        message(WARNING "ParaView needs a shared Python library, but BioDynaMo found "
+            "${PY_LIBRARY}. pvpython, pvbatch and in situ visualization will not work. "
+            "Rebuild Python with PYTHON_CONFIGURE_OPTS=--enable-shared.")
+        return()
+    endif()
+
+    find_program(BDM_OTOOL otool)
+    find_program(BDM_INSTALL_NAME_TOOL install_name_tool)
+    find_program(BDM_CODESIGN codesign)
+    if(NOT BDM_OTOOL OR NOT BDM_INSTALL_NAME_TOOL)
+        message(WARNING "otool and/or install_name_tool were not found. Skipping the "
+            "ParaView Python install name fixup; ParaView may fail to start.")
+        return()
+    endif()
+
+    file(GLOB BDM_PV_FILES
+         "${PV_PREFIX}/bin/*"
+         "${PV_PREFIX}/lib/catalyst/*.so"
+         "${PV_PREFIX}/Applications/paraview.app/Contents/MacOS/*")
+    set(BDM_FIXED_COUNT 0)
+    foreach(BDM_FILE ${BDM_PV_FILES})
+        if(IS_DIRECTORY "${BDM_FILE}" OR IS_SYMLINK "${BDM_FILE}")
+            continue()
+        endif()
+        execute_process(COMMAND ${BDM_OTOOL} -L "${BDM_FILE}"
+                        OUTPUT_VARIABLE BDM_OTOOL_OUT
+                        RESULT_VARIABLE BDM_OTOOL_RESULT
+                        ERROR_QUIET)
+        if(NOT BDM_OTOOL_RESULT EQUAL 0)
+            continue()  # not a Mach-O file, e.g. paraview.conf
+        endif()
+        # Matches the original Homebrew framework and any libpython3.9 a
+        # previous run repointed to, in case the user changed interpreter.
+        string(REGEX MATCH
+               "[^\t\n ]*(Python\\.framework/Versions/3\\.9/Python|libpython3\\.9\\.dylib)"
+               BDM_OLD_PY "${BDM_OTOOL_OUT}")
+        if(NOT BDM_OLD_PY OR BDM_OLD_PY STREQUAL PY_LIBRARY)
+            continue()
+        endif()
+        # Homebrew's python@3.9 still installed: FindPython may report the same
+        # file under another path (libpython3.9.dylib -> ../Python). Keep it.
+        if(EXISTS "${BDM_OLD_PY}")
+            file(REAL_PATH "${BDM_OLD_PY}" BDM_OLD_REAL)
+            file(REAL_PATH "${PY_LIBRARY}" BDM_NEW_REAL)
+            if(BDM_OLD_REAL STREQUAL BDM_NEW_REAL)
+                continue()
+            endif()
+        endif()
+        execute_process(COMMAND ${BDM_INSTALL_NAME_TOOL}
+                                -change "${BDM_OLD_PY}" "${PY_LIBRARY}" "${BDM_FILE}"
+                        RESULT_VARIABLE BDM_INT_RESULT
+                        ERROR_VARIABLE BDM_INT_ERROR)
+        if(NOT BDM_INT_RESULT EQUAL 0)
+            message(WARNING "Could not repoint ${BDM_OLD_PY} in ${BDM_FILE}: ${BDM_INT_ERROR}")
+            continue()
+        endif()
+        # Changing a load command invalidates the signature, and arm64 macOS
+        # refuses to run unsigned code. Re-sign ad hoc.
+        if(BDM_CODESIGN)
+            execute_process(COMMAND ${BDM_CODESIGN} --force --sign - "${BDM_FILE}"
+                            OUTPUT_QUIET ERROR_QUIET)
+        endif()
+        math(EXPR BDM_FIXED_COUNT "${BDM_FIXED_COUNT} + 1")
+    endforeach()
+
+    if(BDM_FIXED_COUNT GREATER 0)
+        message(STATUS "Repointed the Python library in ${BDM_FIXED_COUNT} ParaView file(s) at ${PY_LIBRARY}")
+    endif()
+endfunction()
+
 # Try to find the ROOT package. It is an hard requirement
 # for the project. If ROOT is not found on the system, it
 # will be downloaded. If the found cached ROOT is not the right

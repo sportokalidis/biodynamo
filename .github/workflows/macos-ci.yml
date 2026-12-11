@@ -39,6 +39,10 @@ jobs:
         # Use the installer dependencies, plus libgit2 and Boost for CI coverage.
         brew install $(cat util/installation/osx/package_list_required) libgit2 boost
 
+    # Homebrew disabled python@3.9; CMake finds the pyenv build automatically.
+    - name: Install Python 3.9
+      run: util/installation/osx/install_python.sh
+
     # - name: Cache Third Party Packages
     #   uses: actions/cache@v4
     #   with:

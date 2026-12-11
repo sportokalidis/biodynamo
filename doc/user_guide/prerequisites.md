@@ -247,7 +247,7 @@ be built with C++23, and that combination is tested.
 
  * **libomp**: Development files for OpenMP (API for multiprocessor programming)
  * **open-mpi**: Development files for OpenMP (API for multiprocessor programming)
- * **python@3.9**: Python interpreter
+ * **pyenv**: Builds the Python 3.9 interpreter (Homebrew no longer provides python@3.9)
  * **wget**: Retrieves files from the web
  * **cmake**: Set of tools for automate building, testing of software
  * **ninja**: Ninja is a small build system with a focus on speed
@@ -269,8 +269,18 @@ be built with C++23, and that combination is tested.
 
 ```bash
 brew update; brew upgrade
-brew install libomp open-mpi python@3.9 wget cmake ninja bash tbb qt@5
+brew install libomp open-mpi pyenv wget cmake ninja bash tbb qt@5
 ```
+
+Homebrew disabled `python@3.9` in October 2026. Build Python 3.9 with pyenv
+instead (this takes a few minutes):
+
+```bash
+util/installation/osx/install_python.sh
+```
+
+CMake finds this interpreter automatically. To use another Python 3.9 with a
+shared `libpython`, pass `-DPython3_EXECUTABLE=/path/to/python3.9` to cmake.
 
 #### Optional Packages
 
