@@ -54,6 +54,15 @@ VisualizationAdaptor *VisualizationAdaptor::Create(const std::string &adaptor) {
       h = gPluginMgr->FindHandler("VisualizationAdaptor", adaptor.c_str());
     }
 #endif
+#ifdef USE_STANDALONE_VISUALIZATION
+    // Same fallback as for ParaView above.
+    if (!h && adaptor == "standalone") {
+      gPluginMgr->AddHandler("VisualizationAdaptor", "standalone",
+                             "bdm::StandaloneAdaptor", "VisualizationAdaptor",
+                             "StandaloneAdaptor()");
+      h = gPluginMgr->FindHandler("VisualizationAdaptor", adaptor.c_str());
+    }
+#endif
     if (h) {
       // Try to load the plugin (dynamically load shared library)
       if (h->LoadPlugin() == 0) {
