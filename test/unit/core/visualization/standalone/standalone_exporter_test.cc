@@ -14,6 +14,7 @@
 #ifdef USE_STANDALONE_VISUALIZATION
 
 #include <gtest/gtest.h>
+#include <cstring>
 #include <filesystem>
 #include <fstream>
 #include <memory>
@@ -83,6 +84,28 @@ std::string ReadFile(const std::string& path) {
   return ss.str();
 }
 
+// Reads the Float64 data array `name` of the single-piece file `path`.
+std::vector<double> ReadFloat64Array(const std::string& path,
+                                     const std::string& name) {
+  std::string content = ReadFile(path);
+  std::smatch m;
+  std::regex re("Name=\"" + name + "\"[^>]*offset=\"(\\d+)\"");
+  if (!std::regex_search(content, m, re)) {
+    return {};
+  }
+  size_t start = content.find("<AppendedData encoding=\"raw\">\n_");
+  if (start == std::string::npos) {
+    return {};
+  }
+  start += std::string("<AppendedData encoding=\"raw\">\n_").size() +
+           std::stoul(m[1].str());
+  uint32_t bytes;
+  std::memcpy(&bytes, content.data() + start, sizeof(bytes));
+  std::vector<double> values(bytes / sizeof(double));
+  std::memcpy(values.data(), content.data() + start + sizeof(bytes), bytes);
+  return values;
+}
+
 // Sums the `NumberOfPoints="N"` attribute across every *.vtu piece file
 // whose name starts with `prefix` inside `dir`.
 std::size_t SumNumberOfPoints(const std::string& dir,
@@ -109,8 +132,8 @@ std::size_t SumNumberOfPoints(const std::string& dir,
 /// All other tests in this file construct StandaloneExporter/StandaloneAdaptor
 /// directly, bypassing the mechanism a real bdm.toml-configured simulation
 /// actually uses: VisualizationAdaptor::Create("standalone") resolves a ROOT
-/// TPluginManager handler, dlopen()s libVisualizationAdaptor.so and calls
-/// StandaloneAdaptor::Factory(). This test exercises that path instead, the
+/// TPluginManager handler, dlopen()s libVisualizationAdaptor.so and
+/// constructs a StandaloneAdaptor. This test exercises that path instead, the
 /// same way VisualizationAdaptorDeathTest.MissingParaviewHandler in
 /// paraview/adaptor_test.cc exercises it for the ParaView adaptor.
 /// Run in a fresh process: VisualizationAdaptor::Create() caches the loaded
@@ -198,6 +221,56 @@ TEST(StandaloneExporterTest, WriteAgentsExportsAdditionalDataMembers) {
     }
   }
   EXPECT_TRUE(found_in_piece);
+}
+
+// -----------------------------------------------------------------------------
+/// Members are read at the offsets ROOT's dictionary gives, including
+/// inherited ones (density_ is declared in Cell), Real3 as three components
+/// and AgentUid as its index.
+TEST(StandaloneExporterTest, WriteAgentsReadsMemberValues) {
+  Simulation sim(TEST_NAME, [](Param* param) {
+    param->visualize_agents["StandaloneTestCell"] = {
+        "extra_field_", "density_", "extra_vector_", "extra_uid_"};
+  });
+  std::string out_dir = FreshOutputDir(&sim);
+  auto* rm = sim.GetResourceManager();
+
+  auto* cell = new StandaloneTestCell();
+  cell->SetPosition({0, 0, 0});
+  cell->SetDensity(2.5);
+  cell->extra_field_ = 42;
+  cell->extra_vector_ = {1.5, -2, 3};
+  cell->extra_uid_ = AgentUid(17);
+  rm->AddAgent(cell);
+
+  StandaloneExporter exporter(out_dir);
+  exporter.WriteAgents(0);
+
+  std::string piece = Concat(out_dir, "/StandaloneTestCell-0_0.vtu");
+  EXPECT_EQ(std::vector<double>{42}, ReadFloat64Array(piece, "extra_field_"));
+  EXPECT_EQ(std::vector<double>{2.5}, ReadFloat64Array(piece, "density_"));
+  EXPECT_EQ((std::vector<double>{1.5, -2, 3}),
+            ReadFloat64Array(piece, "extra_vector_"));
+  EXPECT_EQ(std::vector<double>{17}, ReadFloat64Array(piece, "extra_uid_"));
+
+  std::string pvtu = ReadFile(Concat(out_dir, "/StandaloneTestCell-0.pvtu"));
+  EXPECT_NE(std::string::npos,
+            pvtu.find("Name=\"extra_vector_\" NumberOfComponents=\"3\""));
+}
+
+// -----------------------------------------------------------------------------
+/// A listed member that does not exist, or whose type cannot be written,
+/// stops the simulation with a message instead of exporting zeros.
+TEST(StandaloneExporterDeathTest, StopsOnMissingOrUnsupportedMember) {
+  const std::string name = TEST_NAME;
+  auto run = [&](const std::string& member) {
+    Simulation sim(name, [&](Param* param) {
+      param->visualize_agents["StandaloneTestCell"] = {member};
+    });
+    StandaloneExporter exporter(sim.GetOutputDir());
+  };
+  EXPECT_DEATH(run("no_such_member_"), "has no data member 'no_such_member_'");
+  EXPECT_DEATH(run("unsupported_"), "cannot write");
 }
 
 // -----------------------------------------------------------------------------

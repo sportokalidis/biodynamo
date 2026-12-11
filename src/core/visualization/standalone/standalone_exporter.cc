@@ -24,8 +24,10 @@
 // ROOT's dictionary: agent classes by name, and data member offsets.
 #include "TClass.h"
 #include "TDataMember.h"
+#include "TRealData.h"
 
 #include "core/agent/agent.h"
+#include "core/agent/agent_uid.h"
 #include "core/diffusion/diffusion_grid.h"
 #include "core/param/param.h"
 #include "core/resource_manager.h"
@@ -60,40 +62,10 @@ TClass* FindAgentClass(const std::string& name) {
   return classes[0];
 }
 
-/// Read one scalar numeric data member of `agent` through ROOT's dictionary.
-/// Returns false if the member does not exist or has another type.
-bool ReadScalarMember(const Agent* agent, const std::string& name,
-                      double* out) {
-  TClass* cls = TClass::GetClass(typeid(*agent));
-  if (!cls) {
-    return false;
-  }
-  TDataMember* dm = cls->GetDataMember(name.c_str());
-  if (!dm) {
-    return false;
-  }
-
-  const char* addr = reinterpret_cast<const char*>(agent) + dm->GetOffset();
-  std::string tname = dm->GetTypeName();
-
-  if (tname == "double") {
-    *out = *reinterpret_cast<const double*>(addr);
-    return true;
-  }
-  if (tname == "float") {
-    *out = static_cast<double>(*reinterpret_cast<const float*>(addr));
-    return true;
-  }
-  if (tname == "int") {
-    *out = static_cast<double>(*reinterpret_cast<const int*>(addr));
-    return true;
-  }
-  if (tname == "uint64_t" || tname == "unsigned long" ||
-      tname == "unsigned long long") {
-    *out = static_cast<double>(*reinterpret_cast<const uint64_t*>(addr));
-    return true;
-  }
-  return false;
+/// Component `c` of a member stored at `addr`, as a double.
+template <typename T>
+double Get(const char* addr, int c) {
+  return static_cast<double>(reinterpret_cast<const T*>(addr)[c]);
 }
 
 /// Split `n` items into at most `max_pieces` pieces of `per_piece` items
@@ -113,10 +85,64 @@ StandaloneExporter::StandaloneExporter(const std::string& output_dir)
     : output_dir_(output_dir) {
   auto* param = Simulation::GetActive()->GetParam();
   for (const auto& entry : param->visualize_agents) {
-    agent_types_.push_back(
-        {entry.first, FindAgentClass(entry.first),
-         std::vector<std::string>(entry.second.begin(), entry.second.end())});
+    AgentType type{entry.first, FindAgentClass(entry.first), {}};
+    for (const auto& member : entry.second) {
+      type.members.push_back(FindMember(type.tclass, member));
+    }
+    agent_types_.push_back(type);
   }
+}
+
+// -----------------------------------------------------------------------------
+/// The offset comes from TRealData, which also covers inherited members and
+/// adds the offset of the base class. Typedefs such as real_t and Real3 are
+/// resolved by GetTrueTypeName().
+StandaloneExporter::Member StandaloneExporter::FindMember(
+    TClass* tclass, const std::string& name) {
+  TRealData* rd = tclass->GetRealData(name.c_str());
+  if (!rd || !rd->GetDataMember()) {
+    Log::Fatal("StandaloneExporter", Concat("Agent class '", tclass->GetName(),
+                                            "' has no data member '", name,
+                                            "' (listed in visualize_agents)."));
+  }
+  std::string type = rd->GetDataMember()->GetTrueTypeName();
+  Member m{name, static_cast<std::size_t>(rd->GetThisOffset()), Scalar::kDouble,
+           1};
+
+  // MathArray<T, N>, such as Real3: N components.
+  const std::string math_array = "bdm::MathArray<";
+  std::string scalar = type;
+  if (type.rfind(math_array, 0) == 0 && type.back() == '>') {
+    auto comma = type.find(',');
+    if (comma != std::string::npos) {
+      scalar = type.substr(math_array.size(), comma - math_array.size());
+      m.components = std::stoi(type.substr(comma + 1));
+    }
+  }
+
+  static const std::unordered_map<std::string, Scalar> kScalars = {
+      {"double", Scalar::kDouble},
+      {"float", Scalar::kFloat},
+      {"int", Scalar::kInt},
+      {"unsigned int", Scalar::kUInt},
+      {"long", Scalar::kLong},
+      {"long long", Scalar::kLong},
+      {"unsigned long", Scalar::kULong},
+      {"unsigned long long", Scalar::kULong},
+      {"bool", Scalar::kBool},
+      {"bdm::AgentUid", Scalar::kAgentUid}};
+  auto it = kScalars.find(scalar);
+  if (it == kScalars.end() ||
+      (m.components > 1 && it->second == Scalar::kAgentUid)) {
+    Log::Fatal("StandaloneExporter",
+               Concat("Data member '", name, "' of agent class '",
+                      tclass->GetName(), "' has type '", type,
+                      "', which the standalone exporter cannot write. "
+                      "Supported: numbers, bool, AgentUid (written as its "
+                      "index) and MathArray of numbers, such as Real3."));
+  }
+  m.scalar = it->second;
+  return m;
 }
 
 // -----------------------------------------------------------------------------
@@ -171,13 +197,44 @@ void StandaloneExporter::WriteAgentType(const AgentType& type,
     diam[i] = agents[i]->GetDiameter();
   }
 
+  // All agents here are of exactly type.tclass, so the offsets found in the
+  // constructor hold for each of them.
   std::vector<std::vector<double>> extra_vals(type.members.size());
   for (size_t f = 0; f < type.members.size(); ++f) {
-    extra_vals[f].resize(n);
+    const Member& m = type.members[f];
+    extra_vals[f].resize(n * m.components);
     for (uint64_t i = 0; i < n; ++i) {
-      double val = 0.0;
-      ReadScalarMember(agents[i], type.members[f], &val);
-      extra_vals[f][i] = val;
+      const char* base = reinterpret_cast<const char*>(agents[i]) + m.offset;
+      for (int c = 0; c < m.components; ++c) {
+        double v = 0;
+        switch (m.scalar) {
+          case Scalar::kDouble:
+            v = Get<double>(base, c);
+            break;
+          case Scalar::kFloat:
+            v = Get<float>(base, c);
+            break;
+          case Scalar::kInt:
+            v = Get<int>(base, c);
+            break;
+          case Scalar::kUInt:
+            v = Get<unsigned int>(base, c);
+            break;
+          case Scalar::kLong:
+            v = Get<int64_t>(base, c);
+            break;
+          case Scalar::kULong:
+            v = Get<uint64_t>(base, c);
+            break;
+          case Scalar::kBool:
+            v = Get<bool>(base, c);
+            break;
+          case Scalar::kAgentUid:
+            v = reinterpret_cast<const AgentUid*>(base)->GetIndex();
+            break;
+        }
+        extra_vals[f][i * m.components + c] = v;
+      }
     }
   }
 
@@ -233,8 +290,9 @@ void StandaloneExporter::WriteAgentType(const AgentType& type,
     append_array("Float64", "Diameter", 1, diam.data() + begin, count,
                  sizeof(double));
     for (size_t f = 0; f < type.members.size(); ++f) {
-      append_array("Float64", type.members[f], 1, extra_vals[f].data() + begin,
-                   count, sizeof(double));
+      const int nc = type.members[f].components;
+      append_array("Float64", type.members[f].name, nc,
+                   extra_vals[f].data() + begin * nc, count, sizeof(double));
     }
     for (auto& m : metas) {
       vtu << m.tag;
@@ -297,9 +355,9 @@ void StandaloneExporter::WriteAgentsIndex(const AgentType& type,
           " NumberOfComponents=\"1\"/>\n";
   pvtu << "      <PDataArray type=\"Float64\" Name=\"Diameter\""
           " NumberOfComponents=\"1\"/>\n";
-  for (const auto& field : type.members) {
-    pvtu << "      <PDataArray type=\"Float64\" Name=\"" << field
-         << "\" NumberOfComponents=\"1\"/>\n";
+  for (const auto& m : type.members) {
+    pvtu << "      <PDataArray type=\"Float64\" Name=\"" << m.name
+         << "\" NumberOfComponents=\"" << m.components << "\"/>\n";
   }
   pvtu << "    </PPointData>\n";
 

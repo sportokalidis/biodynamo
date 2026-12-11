@@ -15,6 +15,9 @@
 #ifndef UNIT_CORE_VISUALIZATION_STANDALONE_STANDALONE_EXPORTER_TEST_H_
 #define UNIT_CORE_VISUALIZATION_STANDALONE_STANDALONE_EXPORTER_TEST_H_
 
+#include <string>
+
+#include "core/agent/agent_uid.h"
 #include "core/agent/cell.h"
 
 namespace bdm {
@@ -29,6 +32,9 @@ class StandaloneTestCell : public Cell {
   StandaloneTestCell() = default;
 
   int extra_field_ = 0;
+  Real3 extra_vector_ = {0, 0, 0};
+  AgentUid extra_uid_;
+  std::string unsupported_;
 };
 
 }  // namespace standalone_exporter_test_internal

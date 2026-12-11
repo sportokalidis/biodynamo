@@ -56,7 +56,9 @@ class StandaloneExporter {
   /// @param output_dir Directory where all files are written. It must exist
   ///                   before the first Write call.
   /// Looks up the class of every agent type listed in
-  /// Param::visualize_agents, and stops the simulation if one is not found.
+  /// Param::visualize_agents and the offset and type of each data member
+  /// listed for it. Stops the simulation if a class or member is not found,
+  /// or a member has a type that cannot be exported.
   explicit StandaloneExporter(const std::string& output_dir);
   ~StandaloneExporter();
 
@@ -65,8 +67,7 @@ class StandaloneExporter {
   /// as in the ParaView adaptor.
   ///
   /// Per agent: position, Cell_ID (the index of its AgentUid), Diameter, and
-  /// the scalar data members listed for its type, read through ROOT's
-  /// dictionary.
+  /// the data members listed for its type, read through ROOT's dictionary.
   void WriteAgents(uint64_t step);
 
   /// Export each diffusion grid listed in Param::visualize_diffusion, for
@@ -75,12 +76,35 @@ class StandaloneExporter {
   void WriteDiffusion(uint64_t step);
 
  private:
+  /// How a data member is stored.
+  enum class Scalar {
+    kDouble,
+    kFloat,
+    kInt,
+    kUInt,
+    kLong,
+    kULong,
+    kBool,
+    kAgentUid
+  };
+
+  /// A data member to export, found once in ROOT's dictionary.
+  struct Member {
+    std::string name;
+    std::size_t offset;  ///< from the start of the agent
+    Scalar scalar;       ///< type of each component
+    int components;      ///< 1, or N for a MathArray<T, N> such as Real3
+  };
+
   /// An agent type from Param::visualize_agents.
   struct AgentType {
-    std::string name;                  ///< as listed, used in file names
-    TClass* tclass;                    ///< its class in ROOT's dictionary
-    std::vector<std::string> members;  ///< extra data members to export
+    std::string name;             ///< as listed, used in file names
+    TClass* tclass;               ///< its class in ROOT's dictionary
+    std::vector<Member> members;  ///< extra data members to export
   };
+
+  /// Find data member `name` of `tclass`, including inherited ones.
+  static Member FindMember(TClass* tclass, const std::string& name);
 
   /// Directory where all files are written.
   std::string output_dir_;
