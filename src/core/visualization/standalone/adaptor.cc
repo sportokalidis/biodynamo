@@ -14,30 +14,21 @@
 
 #include "core/visualization/standalone/adaptor.h"
 
-#include <filesystem>  // std::filesystem::create_directories (C++17)
-#include <string>
+#include <filesystem>
+#include <memory>
 
-#include "core/param/param.h"  // export_visualization, visualization_interval
-#include "core/scheduler.h"    // GetSimulatedSteps()
-#include "core/simulation.h"   // Simulation::GetActive(), GetOutputDir()
+#include "core/param/param.h"
+#include "core/scheduler.h"
+#include "core/simulation.h"
 #include "core/visualization/standalone/standalone_exporter.h"
 
 namespace bdm {
 
 // -----------------------------------------------------------------------------
-/// ROOT plugin entry point.  TPluginManager resolves "Factory" by name via
-/// cling and calls it to obtain a heap-allocated adaptor instance.  The
-/// returned pointer is owned by the caller (VisualizationAdaptor::Create).
-StandaloneAdaptor* StandaloneAdaptor::Factory() {
-  return new StandaloneAdaptor();
-}
-
-// -----------------------------------------------------------------------------
 StandaloneAdaptor::StandaloneAdaptor() = default;
 
 // -----------------------------------------------------------------------------
-/// Deletes the exporter, which flushes and closes any open file streams.
-StandaloneAdaptor::~StandaloneAdaptor() { delete exporter_; }
+StandaloneAdaptor::~StandaloneAdaptor() = default;
 
 // -----------------------------------------------------------------------------
 /// Called by VisualizationOp every simulation step. Like the ParaView adaptor,
@@ -54,7 +45,7 @@ void StandaloneAdaptor::Visualize() {
 
   if (!initialized_) {
     std::filesystem::create_directories(sim->GetOutputDir());
-    exporter_ = new StandaloneExporter(sim->GetOutputDir());
+    exporter_ = std::make_unique<StandaloneExporter>(sim->GetOutputDir());
     initialized_ = true;
   }
 

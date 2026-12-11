@@ -11,81 +11,41 @@
 // regarding copyright ownership.
 //
 // -----------------------------------------------------------------------------
-//
-// StandaloneAdaptor: a VisualizationAdaptor that writes VTK XML files
-// (VTU/PVTU for agents, VTI/PVTI for diffusion) using only the C++ standard
-// library and ROOT reflection.
-//
-// It is the dependency-free counterpart of ParaviewAdaptor: no VTK, no Qt,
-// no ParaView installation is required.  The class is compiled into a
-// separate shared library (libVisualizationAdaptor.so) and loaded at
-// runtime by ROOT's TPluginManager, exactly as ParaviewAdaptor is.
-//
-// Design pattern — Strategy + Plugin:
-//   VisualizationAdaptor is an abstract Strategy interface with one method
-//   Visualize().  The concrete strategy (this class vs ParaviewAdaptor) is
-//   selected at runtime by the "adaptor" key in bdm.toml without recompiling
-//   the simulation.  ROOT's plugin system acts as the factory/registry.
-//
-// Lifecycle:
-//   Factory()   — called once by TPluginManager; returns a heap-allocated
-//                 instance.  ROOT owns the pointer.
-//   Visualize() — called every exported time step by VisualizationOp.
-//                 On the first call, it lazily creates the output directory
-//                 and the StandaloneExporter.  On every call it delegates
-//                 the actual I/O to the exporter.
-//   ~StandaloneAdaptor() — deletes the exporter (closes file handles).
-//
-// -----------------------------------------------------------------------------
 
 #ifndef CORE_VISUALIZATION_STANDALONE_ADAPTOR_H_
 #define CORE_VISUALIZATION_STANDALONE_ADAPTOR_H_
 
-#include "core/util/root.h"                            // BDM_CLASS_DEF_NV
-#include "core/visualization/visualization_adaptor.h"  // abstract base
+#include <memory>
+
+#include "core/util/root.h"
+#include "core/visualization/visualization_adaptor.h"
 
 namespace bdm {
 
-// Forward declaration — keeps the exporter header out of translation units
-// that only need to know the adaptor exists (e.g. visualization_adaptor.cc).
 class StandaloneExporter;
 
-// -----------------------------------------------------------------------------
-/// Visualization adaptor that exports simulation state to VTK XML files
-/// without linking against VTK or ParaView.
+/// Visualization adaptor that exports VTK XML files without VTK or ParaView,
+/// through StandaloneExporter. Like ParaviewAdaptor, it is built into
+/// libVisualizationAdaptor and loaded through ROOT's plugin manager
+/// (etc/plugins/VisualizationAdaptor/P000_StandaloneAdaptor.C). Select it
+/// with
 ///
-/// Registered with ROOT's plugin manager under the name "standalone".
-/// Select it in bdm.toml with:
-///   [visualization]
-///   adaptor = "standalone"
-// -----------------------------------------------------------------------------
+///     [visualization]
+///     adaptor = "standalone"
 class StandaloneAdaptor : public VisualizationAdaptor {
  public:
-  /// Required by the ROOT plugin system.  TPluginManager calls this static
-  /// function (via cling) to create a new instance of the adaptor.
-  static StandaloneAdaptor* Factory();
-
   StandaloneAdaptor();
   ~StandaloneAdaptor() override;
 
-  /// Called every exported time step by VisualizationOp.
-  /// Writes agent VTU files and diffusion VTI files if export is enabled
-  /// and the current step is a multiple of visualization_interval.
+  /// Called every simulation step by VisualizationOp. Writes the agents and
+  /// diffusion grids when export_visualization is set and the step is a
+  /// multiple of visualization_interval.
   void Visualize() override;
 
  private:
-  /// True after the output directory and exporter have been created on the
-  /// first Visualize() call.  Avoids redundant filesystem operations.
   bool initialized_ = false;
+  std::unique_ptr<StandaloneExporter> exporter_;
 
-  /// Owns the writer object that performs the actual VTK XML I/O.
-  /// Allocated lazily in Visualize(); deleted in the destructor.
-  StandaloneExporter* exporter_ = nullptr;
-
-  // ROOT dictionary macro — generates RTTI metadata so that TPluginManager
-  // can resolve and call Factory() by name at runtime.
-  // "NV" = no virtual ROOT I/O (this class is not persisted to ROOT files).
-  // "1"  = class version for ROOT I/O versioning.
   BDM_CLASS_DEF_NV(StandaloneAdaptor, 1);
 };
 
