@@ -63,6 +63,11 @@ jobs:
       with:
         fetch-depth: 0
 
+    # The install step above uses the v1.04-patches installer, which still asks
+    # Homebrew for the disabled python@3.9. Build it the way master does.
+    - name: Install Python 3.9
+      run: util/installation/osx/install_python.sh
+
     - name: Set INSTALL_DIR
       run: |
         if [ "${{ github.event_name }}" = "push" ]; then

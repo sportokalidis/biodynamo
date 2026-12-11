@@ -226,17 +226,36 @@ endif()
 
 
 if(NOPYENV)
-   # On macOS
-   # need to give hint which binary to find, however ideally it should be taken from the range spec 
-   set(Python3_EXECUTABLE "${BREW_PREFIX}/bin/python3.9")
-   find_package(Python3 3.9.1...<3.10 COMPONENTS Interpreter Development)
-   set(pythonvers ${Python_VERSION})
-   if (NOT Python3_FOUND)
-      message(FATAL_ERROR "We did not find the Python 3.9 interpreter. "
-         "Please run ./prerequisites.sh (or \"brew install python@3.9\") "
-         "again before calling cmake. The Python 3.9 interpreter "
-         "is required in order to successfully use BioDynaMo.")      
+   # On macOS. Homebrew disabled python@3.9 on 2026-10-15, so it can no longer
+   # be installed there. Use, in this order: an interpreter the user passes with
+   # -DPython3_EXECUTABLE, Homebrew's python3.9 if it is still installed, or the
+   # pyenv build that util/installation/osx/install_python.sh creates.
+   if(NOT Python3_EXECUTABLE)
+      set(BDM_MACOS_PYTHON_VERSION "3.9.25")
+      if(DEFINED ENV{PYENV_ROOT})
+         set(BDM_PYENV_ROOT "$ENV{PYENV_ROOT}")
+      else()
+         set(BDM_PYENV_ROOT "$ENV{HOME}/.pyenv")
+      endif()
+      foreach(BDM_PY_CANDIDATE
+              "${BREW_PREFIX}/bin/python3.9"
+              "${BDM_PYENV_ROOT}/versions/${BDM_MACOS_PYTHON_VERSION}/bin/python3.9")
+         if(EXISTS "${BDM_PY_CANDIDATE}")
+            set(Python3_EXECUTABLE "${BDM_PY_CANDIDATE}")
+            break()
+         endif()
+      endforeach()
    endif()
+   find_package(Python3 3.9.1...<3.10 COMPONENTS Interpreter Development)
+   set(pythonvers ${Python3_VERSION})
+   if (NOT Python3_FOUND)
+      message(FATAL_ERROR "We did not find a Python 3.9 interpreter. "
+         "Homebrew no longer installs python@3.9. Please run ./prerequisites.sh "
+         "(or util/installation/osx/install_python.sh) again before calling cmake, "
+         "which builds Python 3.9 with pyenv. You can also point cmake to another "
+         "Python 3.9 with a shared libpython: -DPython3_EXECUTABLE=/path/to/python3.9")
+   endif()
+   message(STATUS "Using Python ${Python3_VERSION}: ${Python3_EXECUTABLE}")
 else()
    # Check if the platform-specific Python 3.9 from PyEnv is installed
    set(pythonvers "3.9.1")
@@ -454,6 +473,11 @@ if(paraview)
       endif()
       find_package(ParaView ${CMAKE_BDM_PVVERSION} CONFIG COMPONENTS Catalyst PythonCatalyst VTKExtensionsIOCore
                    PATHS ${CMAKE_THIRD_PARTY_DIR}/paraview)
+    endif()
+
+    if(APPLE AND ParaView_FOUND)
+      list(GET Python3_LIBRARIES 0 BDM_PY_LIBRARY)
+      fix_paraview_python_install_names("${ParaView_PREFIX_PATH}" "${BDM_PY_LIBRARY}")
     endif()
 
     include_directories(${ParaView_PREFIX_PATH}/include/paraview-${CMAKE_BDM_PVVERSION})
